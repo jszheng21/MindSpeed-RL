@@ -1,0 +1,10 @@
+input: /data/verifiable-coding-problems-python-only-sandbox/train.parquet
+tokenizer_name_or_path: /data/DeepSeek-R1-Distill-Qwen-1.5B
+output_prefix: ./data/verifiable-python
+handler_name: CodeAlpacaStyleInstructionHandler
+tokenizer_type: HuggingFaceTokenizer
+workers: 8
+log_interval: 1000
+prompt_type: empty
+dataset_additional_keys: [labels,reward_model]
+map_keys:  {"prompt":"prompt", "query":"", "response": "solutions", "system":""}

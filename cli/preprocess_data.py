@@ -64,11 +64,13 @@ def preprocess(config):
     splitter = build_splitter(args)
 
     logger.info(f"building dataset: {args.input}")
+    # 1. 构建数据集，包括转换格式、过滤长度为0的数据
     raw_data = build_dataset(args)
 
     if args.n_subs == 1:
         handler = get_dataset_handler(args, raw_data, tokenizer, splitter)
         # serialize to bin&idx
+        # 2. 数据分词存储，包括分词、序列化存储为二进制文件和索引文件
         handler.serialize_to_disk()
     else:
         target_prefix = args.output_prefix
