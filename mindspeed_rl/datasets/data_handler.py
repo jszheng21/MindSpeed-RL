@@ -153,10 +153,17 @@ class BaseDatasetHandler(object):
         logger.info(f"Time to startup:{startup_end - startup_start}")
 
         skip_num = 0
+        # :param doc: dict
+        #     key is json_key
+        #     value (3-d list) is a list of sentences (2-d list)
         for i, doc in enumerate(self.tokenized_dataset.iter(batch_size=iteration_batch_size), start=1):
             # In post-training stage, we need to drop the data exceeded set sequence-length
             skip_indices = set()
             for key in self.args.json_keys:
+                # [9/11] (Jason): For reward_model key, we do not check its length.
+                if key == "reward_model":
+                    continue
+
                 batch = [sentences for sentences in doc[key] if len(sentences) > 0]
 
                 if len(batch) == 0:
@@ -168,18 +175,21 @@ class BaseDatasetHandler(object):
                             skip_indices.add((j, k))
 
             for key in self.args.json_keys:
+                # 3-d list, len(batch) = iteration_batch_size
                 batch = [sentences for sentences in doc[key] if len(sentences) > 0]
 
                 if len(batch) == 0:
                     continue
-
+                
                 for j, sentences in enumerate(batch):
+                    # 1-d list
                     for k, sentence in enumerate(sentences):
                         if (j, k) in skip_indices:
                             skip_num = skip_num + 1
                             continue
 
                         total_bytes_processed += len(sentence) * np.int32().itemsize
+                        # Output to binary file
                         builders[key].add_item(sentence)
                     builders[key].end_document()
 
@@ -191,6 +201,8 @@ class BaseDatasetHandler(object):
                 logger.info(f"Processed {batch_id} documents ({batch_id / elapsed} docs/s, {mbs} MB/s).")
 
         logger.info(f"Skip {skip_num / len(self.args.json_keys)} sample exceeded seq-length({self.args.seq_length})")
+        
+        # Output to index file, with sequence_lengths (1-d list) and document_indices (1-d list)
         for key in self.args.json_keys:
             builders[key].finalize(output_idx_files[key])
 
@@ -460,6 +472,89 @@ class Math17kAlpacaStyleInstructionHandler(R1AlpacaStyleInstructionHandler):
     pass
 
 
+# Example of a code-alpaca style instruction dataset
+# {
+#   "prompt":[{"content":"Solve the following coding problem using the programming language python:\n\nYou are provided with array of positive non-zero ints and int n representing n-th power (n >= 2).\n\nFor the given array, calculate the sum of each value to the n-th power. Then subtract the sum of the original array.\n\nExample 1: Input: {1, 2, 3}, 3 --> (1 ^ 3 + 2 ^ 3 + 3 ^ 3 ) - (1 + 2 + 3) --> 36 - 6 --> Output: 30\n\nExample 2: Input: {1, 2}, 5  --> (1 ^ 5 + 2 ^ 5) - (1 + 2) --> 33 - 3 --> Output: 30\n\nWrite your solution by modifying this code:\n\n```python\ndef modified_sum(a, n):\n\t\n```\n\nYour solution should implemented in the function \"modified_sum\". The inputs will be passed to it and it should return the correct solution.\n\n\nNow solve the problem and return the code.","role":"user"}],
+#   "solutions":["```python\ndef modified_sum(lst, p):\n\treturn sum((n ** p - n for n in lst))\n\n```"],
+#   "reward_model":{"ground_truth":"{\"input\": [[[1, 2, 3], 3], [[1, 2], 5], [[3, 5, 7], 2], [[1, 2, 3, 4, 5], 3], [[2, 7, 13, 17], 2], [[2, 5, 8], 3], [[2, 4, 6, 8], 6], [[5, 10, 15], 4], [[3, 6, 9, 12], 3]], \"output\": [[30], [30], [68], [210], [472], [630], [312940], [61220], [2670]], \"fn_name\": \"modified_sum\", \"type\": \"function_call\"}","style":"rule"},
+#   "data_source":"taco"
+# }
+class CodeAlpacaStyleInstructionHandler(BaseDatasetHandler):
+    """
+    Handle LlamaFactory supported dataset format
+    a Llama-factory Alpaca instruction dataset handler
+    """
+
+    def __init__(self, args, raw_datasets, tokenizer, splitter):
+        super().__init__(args, raw_datasets, tokenizer, splitter)
+        # self.prompter is unused in LlamaFactoryInstructionHandler
+        self.prompter = None
+        self.train_on_inputs = False
+        self.args.json_keys = ["input_ids", "attention_mask", *args.dataset_additional_keys]
+        # use '_packed' string to mark that this is a _packed dataset
+        self.args.output_prefix = self.args.output_prefix + "_packed"
+        self.ignored_label = -100
+        self.is_multi_turn = True
+        self.llama_factory_template = get_model_template(args.prompt_type.strip(), args.prompt_type_path.strip())
+
+    def _format_msg(self, sample):
+        return sample
+
+    def _tokenize_prompt(
+        self,
+        example,
+        template,
+        tokenizer,
+    ) -> Dict[str, List[List[int]]]:
+        model_inputs = {"input_ids": [], "attention_mask": []}
+        input_ids = []
+        if len(example["prompt"]) % 2 != 1 or len(example["response"]) != 1:
+            # this message is invalid
+            messages = [{'role': 'user', 'content': ''}, {'role': 'assistant', 'content': ''}]
+        else:
+            messages = example["prompt"] + example["response"]
+
+        for source_ids, target_ids in self.llama_factory_template.encode_multiturn(
+                tokenizer, messages, example["system"][0], example["tools"][0]
+        ):
+            input_ids += source_ids
+
+        model_inputs["input_ids"] = input_ids
+        model_inputs["attention_mask"] = [1] * len(input_ids)
+
+        for add_key in self.args.dataset_additional_keys:
+            if add_key == "labels":
+                model_inputs["labels"] = self._unwrapped_tokenizer.encode(
+                    example["response"][-1]["content"], padding=False, add_special_tokens=False)
+            elif add_key == "reward_model":
+                # TODO
+                # 对于 reward_model 字段（dict），转换成 str 后再分词
+                model_inputs[add_key] = self._unwrapped_tokenizer.encode(
+                    str(example[add_key]), padding=False, add_special_tokens=False)
+                
+                # 不分词
+                # model_inputs[add_key] = example[add_key]
+            else:
+                # 对于其他的 key，直接分词
+                model_inputs[add_key] = self._unwrapped_tokenizer.encode(
+                    example[add_key], padding=False, add_special_tokens=False)
+
+        return model_inputs
+
+    def _filter(self, sample):
+        messages = self._format_msg(sample)
+        tokenized_full_prompt = self._tokenize_prompt(
+            messages,
+            self.llama_factory_template,
+            self.tokenizer.tokenizer
+        )
+
+        for key in self.args.json_keys:
+            tokenized_full_prompt[key] = [tokenized_full_prompt[key]]
+
+        return tokenized_full_prompt
+
+
 def _get_handler_cls(handler_name=None):
     """choose dataset class by dataset_name"""
     current_module = sys.modules.get(__name__)
@@ -574,6 +669,7 @@ def build_dataset(args):
         "AlpacaStylePairwiseHandler",
         "R1AlpacaStyleInstructionHandler",
         "Math17kAlpacaStyleInstructionHandler",
+        "CodeAlpacaStyleInstructionHandler",
     ]:
         handler_dataset_attr = get_handler_dataset_attr(args.handler_name, args.dataset_additional_keys, args.map_keys,
                                                         raw_datasets)

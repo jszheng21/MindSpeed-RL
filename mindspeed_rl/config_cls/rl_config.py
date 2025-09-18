@@ -96,6 +96,12 @@ class RLConfig(BaseConfig):
         self.verifier_timeout = 30
         self.integrated_mode_config = None
         self.use_kl_in_reward = False
+        
+        # sandbox
+        self.sandbox_fusion_url = None
+        self.sandbox_timeout = 30
+        self.reward_computing_num_processes = 16
+        self.reward_computing_process_timeout = 1200
 
         self.shuffle_mini_batch = False
         self.enable_sharding_validate = False

@@ -119,6 +119,8 @@ def get_handler_dataset_attr(handler_name, dataset_additional_keys, map_keys, ra
     if "AlpacaStyle" in handler_name:
         if "Math17k" in handler_name:
             dataset_attr.formatting = "math17k_alpaca"
+        elif "Code" in handler_name:
+            dataset_attr.formatting = "code"
         else:
             dataset_attr.formatting = "alpaca"
         column_names = ["prompt", "query", "response", "history", "system", "chosen", "rejected"]
@@ -158,6 +160,8 @@ def align_dataset(dataset, dataset_attr, data_args):
         convert_func = partial(convert_alpaca_to_intermediate, dataset_attr=dataset_attr)
     elif dataset_attr.formatting == "math17k_alpaca":
         convert_func = partial(convert_math17k_to_intermediate, dataset_attr=dataset_attr)
+    elif dataset_attr.formatting == "code":
+        convert_func = partial(convert_code_to_intermediate, dataset_attr=dataset_attr)
 
     column_names = [k for k in next(iter(dataset)) if k not in dataset_attr.dataset_additional_keys]
 
@@ -257,6 +261,71 @@ def convert_math17k_to_intermediate(sample: Dict[str, List[Any]], dataset_attr: 
     outputs["tools"].append("")
 
     for add_key in dataset_attr.dataset_additional_keys:
+        if add_key != "labels":
+            outputs[add_key] = sample[add_key]
+
+    return outputs
+
+
+def convert_code_to_intermediate(sample: Dict[str, List[Any]], dataset_attr: "InstructionDatasetAttr"):
+    outputs = {"prompt": [], "response": [], "system": [], "tools": []}
+    prompt = []
+    
+    if dataset_attr.history and (isinstance(sample[dataset_attr.history], list) or isinstance(sample[dataset_attr.history], dict)):
+        for old_prompt, old_response in sample[dataset_attr.history]:
+            prompt.append({"role": Role.USER.value, "content": old_prompt})
+            prompt.append({"role": Role.ASSISTANT.value, "content": old_response})
+
+    content = []
+    if dataset_attr.prompt and sample[dataset_attr.prompt]:
+        content.append(sample[dataset_attr.prompt])
+
+    if dataset_attr.query and sample[dataset_attr.query]:
+        content.append(sample[dataset_attr.query])
+
+    content = content[0]
+    prompt.append({"role": Role.USER.value, "content": "\n".join([content[0]["content"]])})
+
+    if dataset_attr.ranking:
+        if dataset_attr.chosen and isinstance(sample[dataset_attr.chosen], list):
+            response = [
+                {"role": Role.ASSISTANT.value, "content": sample[dataset_attr.chosen][0]},
+                {"role": Role.ASSISTANT.value, "content": sample[dataset_attr.rejected][1]},
+            ]
+        elif dataset_attr.chosen and isinstance(sample[dataset_attr.chosen], str):
+            response = [
+                {"role": Role.ASSISTANT.value, "content": sample[dataset_attr.chosen]},
+                {"role": Role.ASSISTANT.value, "content": sample[dataset_attr.rejected]},
+            ]
+        else:
+            response = []
+    else:
+        if dataset_attr.response and isinstance(sample[dataset_attr.response], list):
+            response = [
+                {
+                    "role": Role.ASSISTANT.value,
+                    "content": content
+                }
+                for content in sample[dataset_attr.response]
+            ]
+        elif dataset_attr.response and isinstance(sample[dataset_attr.response], str):
+            response = [
+                {
+                    "role": Role.ASSISTANT.value, 
+                    "content": sample[dataset_attr.response]
+                }
+            ]
+        else:
+            response = []
+
+    outputs["prompt"] = prompt
+    outputs["response"] = response
+    outputs["system"].append(sample[dataset_attr.system] if dataset_attr.system else "")
+    outputs["tools"].append("")
+
+    for add_key in dataset_attr.dataset_additional_keys:
+        # 对于非 labels 的其他属性，直接赋值
+        # 对于 labels 属性不做处理，由后面的逻辑赋值
         if add_key != "labels":
             outputs[add_key] = sample[add_key]
 

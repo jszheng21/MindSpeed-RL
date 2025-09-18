@@ -16,6 +16,8 @@ from typing import Optional, Tuple, Type, Union, List
 
 import torch
 import numpy
+import numpy as np
+import json
 
 _INDEX_HEADER = b"MMIDIDX\x00\x00"
 
@@ -35,6 +37,7 @@ def get_packed_indexed_dataset(data_prefix: str, filter_length: Optional[int] = 
         max_len = filter_length if filter_length and field == 'input_ids' else None
         packed_dataset[field] = IndexedDataset(f"{data_prefix}_packed_{field}_document", max_len=max_len)
 
+    # Filter the ones whose input_ids length is larger than filter_length, not cutting the sequences
     if filter_length and not is_pairwise_dataset:
         filter_mask = packed_dataset['input_ids'].get_filter_mask()
         for field in packed_dataset:
@@ -42,6 +45,142 @@ def get_packed_indexed_dataset(data_prefix: str, filter_length: Optional[int] = 
 
     combine_dataset = CombinedDataset(packed_dataset)
     return combine_dataset
+
+
+class JsonlDataset(torch.utils.data.Dataset):
+    """Dataset for loading fields from JSONL files.
+    
+    This dataset maintains the same interface as IndexedDataset but loads data from JSONL.
+    
+    Args:
+        jsonl_path (str): Path to the JSONL file
+        fields (List[str]): Fields to extract from the JSONL file
+    """
+    
+    def __init__(self, jsonl_path: str, fields: List[str]):
+        super().__init__()
+        self.jsonl_path = jsonl_path
+        self.fields = fields
+        self.data = {field: [] for field in fields}
+        self.sequence_lengths = []
+        
+        # Load all data from JSONL
+        with open(jsonl_path, 'r') as f:
+            for line in f:
+                item = json.loads(line.strip())
+                for field in fields:
+                    if field in item:
+                        self.data[field].append(item[field])
+                    else:
+                        self.data[field].append(None)
+                
+                # Use first field's length as sequence length
+                if fields:
+                    field_data = item.get(fields[0])
+                    if isinstance(field_data, list):
+                        self.sequence_lengths.append(len(field_data))
+                    else:
+                        self.sequence_lengths.append(1)
+        
+        self.sequence_lengths = np.array(self.sequence_lengths, dtype=np.int32)
+        self.field_datasets = {}
+        
+        # Create individual field datasets
+        for field in fields:
+            self.field_datasets[field] = _JsonlFieldDataset(self.data[field], self.sequence_lengths)
+    
+    def get_field(self, field: str) -> '_JsonlFieldDataset':
+        """Get a dataset for a specific field.
+        
+        Args:
+            field (str): The field name
+            
+        Returns:
+            _JsonlFieldDataset: A dataset for the specified field
+        """
+        return self.field_datasets[field]
+    
+    def do_filter(self, mask: np.ndarray) -> None:
+        """Apply a filter mask to all fields.
+        
+        Args:
+            mask (np.ndarray): Boolean mask for filtering
+        """
+        for field in self.fields:
+            self.field_datasets[field].do_filter(mask)
+        self.sequence_lengths = self.sequence_lengths[mask]
+
+
+class _JsonlFieldDataset(torch.utils.data.Dataset):
+    """Dataset for a single field from a JSONL file.
+    
+    This implements the same interface as IndexedDataset for a single field.
+    
+    Args:
+        data (List): The data for this field
+        sequence_lengths (np.ndarray): The sequence lengths
+    """
+    
+    def __init__(self, data: List, sequence_lengths: np.ndarray):
+        self.data = data
+        self.sequence_lengths = sequence_lengths
+        self.document_indices = np.array([len(data)], dtype=np.int64)
+        self.filter_mask = None
+    
+    def __len__(self) -> int:
+        return len(self.data)
+    
+    def __getitem__(self, idx: Union[int, np.integer, slice]):
+        if isinstance(idx, (int, np.integer)):
+            return self.data[idx]
+        elif isinstance(idx, slice):
+            start, stop, step = idx.indices(len(self))
+            if step != 1:
+                raise ValueError("Slices must be contiguous")
+            return self.data[start:stop]
+        else:
+            raise TypeError(f"Unexpected type for idx: {type(idx)}")
+    
+    def get(self, idx: int, offset: int = 0, length: Optional[int] = None):
+        """Get a single item with optional offset and length.
+        
+        Note: For non-list items, offset and length are ignored.
+        
+        Args:
+            idx (int): The index
+            offset (int): Start offset (for list data)
+            length (Optional[int]): Length to get (for list data)
+            
+        Returns:
+            The data at the specified index
+        """
+        item = self.data[idx]
+        if isinstance(item, list) and (offset > 0 or length is not None):
+            if length is None:
+                length = len(item) - offset
+            return item[offset:offset+length]
+        return item
+    
+    def get_filter_mask(self):
+        return self.filter_mask
+    
+    def do_filter(self, mask):
+        """Apply a filter mask to the data.
+        
+        Args:
+            mask (np.ndarray): Boolean mask for filtering
+        """
+        if len(mask) != len(self.data):
+            raise ValueError(f"Filter mask length ({len(mask)}) doesn't match data length ({len(self.data)})")
+            
+        filtered_data = []
+        for i, include in enumerate(mask):
+            if include:
+                filtered_data.append(self.data[i])
+        
+        self.data = filtered_data
+        self.filter_mask = mask
+        self.sequence_lengths = self.sequence_lengths[mask] if hasattr(self, 'sequence_lengths') else None
 
 
 class IndexedDataset(torch.utils.data.Dataset):
@@ -280,7 +419,9 @@ class CombinedDataset(torch.utils.data.Dataset):
     def __init__(self, datasets: dict):
         # check input dataset info
         self.length = len(list(datasets.values())[0])
-        for dataset in datasets.values():
+        for dataset_name, dataset in datasets.items():
+            print(f"Dataset {dataset_name}, {dataset} length: {len(dataset)} self.length: {self.length}")
+
             if len(dataset) != self.length:
                 raise Exception("Dimension is not correct !")
         self.datasets = datasets
